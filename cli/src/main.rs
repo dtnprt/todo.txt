@@ -18,6 +18,7 @@ mod git;
 mod highlight;
 mod input;
 mod list;
+mod merge;
 mod ops;
 mod store;
 mod switcher;

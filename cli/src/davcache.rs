@@ -165,7 +165,7 @@ fn register(server: &Server, url: &str) {
             }
             let now = Instant::now();
             if d.join("local.txt").exists() {
-                if now >= next_try && !matches!(sync(&server, &url, None), Ok(Some(_))) {
+                if now >= next_try && !matches!(sync(&server, &url), Ok(Some(_))) {
                     next_try = Instant::now() + POLL;
                 }
             } else if now >= next_poll {
@@ -175,7 +175,10 @@ fn register(server: &Server, url: &str) {
                         if e.is_some() && e != base_etag(&d) {
                             if let Ok((text, etag)) = webdav::get(&server, &url) {
                                 let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                                store_base_with(&d, &url, &text, etag.as_deref(), true, false);
+                                // saved meanwhile: that text was made from the old base, `sync` merges it
+                                if !d.join("local.txt").exists() {
+                                    store_base_with(&d, &url, &text, etag.as_deref(), true, false);
+                                }
                             }
                         }
                     }
@@ -193,7 +196,7 @@ pub fn flush() {
     let list: Vec<(String, Server)> = WORKERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for (url, server) in list {
         if pending(&url) {
-            let _ = sync(&server, &url, None);
+            let _ = sync(&server, &url);
         }
     }
 }
@@ -268,44 +271,7 @@ pub fn reordered(old: &[String], new: &[String]) -> bool {
     common(old, new) != common(new, old)
 }
 
-/// Line-based three-way merge (see the module comment). `server` order is kept, added lines go last.
-pub fn merge3(base: &str, local: &str, server: &str) -> String {
-    let (removed, added) = line_diff(&lines(base), &lines(local));
-    let mut rm: HashMap<String, usize> = HashMap::new();
-    for l in removed {
-        *rm.entry(l).or_insert(0) += 1;
-    }
-    let mut out: Vec<String> = Vec::new();
-    let mut have: HashMap<String, usize> = HashMap::new();
-    for l in server.lines() {
-        if let Some(k) = rm.get_mut(l) {
-            if *k > 0 {
-                *k -= 1;
-                continue;
-            }
-        }
-        if !l.trim().is_empty() {
-            *have.entry(l.to_string()).or_insert(0) += 1;
-        }
-        out.push(l.to_string());
-    }
-    for l in added {
-        // the server already got the same line (added on both sides): do not duplicate it
-        if let Some(k) = have.get_mut(&l) {
-            if *k > 0 {
-                *k -= 1;
-                continue;
-            }
-        }
-        out.push(l);
-    }
-    let nl = if server.contains("\r\n") || (server.is_empty() && local.contains("\r\n")) { "\r\n" } else { "\n" };
-    let mut s = out.join(nl);
-    if !out.is_empty() {
-        s.push_str(nl);
-    }
-    s
-}
+pub use crate::merge::merge3;
 
 pub struct Got {
     pub text: String,
@@ -320,9 +286,11 @@ pub fn get(server: &Server, url: &str) -> Result<Got, Error> {
     if active() {
         let d = dir(url);
         register(server, url);
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner()); // text and token belong together
         if let Some(text) = read(&d, "local.txt").or_else(|| read(&d, "base.txt")) {
             return Ok(Got { text, etag: token(&d), offline: is_offline() });
         }
+        drop(_g);
         // nothing cached yet: fetch once, then the cache takes over
         let mut g = get_remote(server, url)?;
         g.etag = token(&d).or(g.etag);
@@ -334,7 +302,7 @@ pub fn get(server: &Server, url: &str) -> Result<Got, Error> {
 fn get_remote(server: &Server, url: &str) -> Result<Got, Error> {
     let d = dir(url);
     if d.join("local.txt").exists() {
-        return match sync(server, url, None)? {
+        return match sync(server, url)? {
             Some(g) => Ok(g),
             None => Ok(Got { text: read(&d, "local.txt").unwrap_or_default(), etag: base_etag(&d), offline: true }),
         };
@@ -364,58 +332,107 @@ pub struct Put {
     pub merged: Option<String>,
 }
 
-/// Write a remote file (`etag` = version that was read). While the server is unreachable the text is kept
-/// as pending local version; a conflict with pending offline work is merged instead of refused.
-pub fn put(server: &Server, url: &str, text: &str, etag: Option<&str>) -> Result<Put, Error> {
+/// Write a remote file. `etag` = version that was read, `base` = the text of that version: when the file changed since then
+/// (server, background worker, another program with the same cache) both changes are merged. Without `base` the text
+/// replaces the file (an explicit "save here"). While the server is unreachable the text is kept as pending local version.
+pub fn put(server: &Server, url: &str, text: &str, etag: Option<&str>, base: Option<&str>) -> Result<Put, Error> {
     let d = dir(url);
-    if active() {
+    let fast = active();
+    if fast {
         register(server, url);
+    }
+    let mut text = text.to_string();
+    let mut merged = false;
+    if fast || d.join("local.txt").exists() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if read(&d, "base.txt").as_deref() == Some(text) {
+        // the cached version is newer than the one this text was made from: its changes must not look like deletions
+        if let (Some(b), Some(cur)) = (base, read(&d, "local.txt").or_else(|| read(&d, "base.txt"))) {
+            if cur != b {
+                let m = merge3(b, &text, &cur);
+                merged = m != text;
+                text = m;
+            }
+        }
+        if read(&d, "base.txt").as_deref() == Some(text.as_str()) {
             let _ = fs::remove_file(d.join("local.txt")); // back to the server version: nothing to push
         } else {
-            write(&d, "local.txt", text);
+            write(&d, "local.txt", &text);
             write(&d, "url.txt", url);
         }
-        return Ok(Put { etag: token(&d).or_else(|| etag.map(str::to_string)), offline: false, merged: None });
+        if fast {
+            return Ok(Put { etag: token(&d).or_else(|| etag.map(str::to_string)), offline: false, merged: merged.then_some(text) });
+        }
     }
     if d.join("local.txt").exists() {
-        return match sync(server, url, Some(text))? {
-            Some(g) => Ok(Put { etag: g.etag, offline: false, merged: if g.text != text { Some(g.text) } else { None } }),
-            None => Ok(Put { etag: base_etag(&d), offline: true, merged: None }),
+        return match sync(server, url)? {
+            Some(g) => Ok(Put { etag: g.etag, offline: false, merged: if merged || g.text != text { Some(g.text) } else { None } }),
+            None => Ok(Put { etag: base_etag(&d), offline: true, merged: merged.then_some(text) }),
         };
     }
-    match webdav::put(server, url, text, etag) {
+    let keep_pending = |text: &str| {
+        write(&d, "local.txt", text);
+        write(&d, "url.txt", url);
+        set_offline(true);
+        Ok(Put { etag: etag.map(str::to_string), offline: true, merged: None })
+    };
+    match webdav::put(server, url, &text, etag) {
         Ok(e) => {
-            store_base(&d, url, text, e.as_deref());
+            store_base(&d, url, &text, e.as_deref());
             set_offline(false);
             Ok(Put { etag: e, offline: false, merged: None })
         }
-        Err(Error::Offline(_)) => {
-            write(&d, "local.txt", text);
-            write(&d, "url.txt", url);
-            set_offline(true);
-            Ok(Put { etag: etag.map(str::to_string), offline: true, merged: None })
-        }
+        Err(Error::Offline(_)) => keep_pending(&text),
         Err(Error::Conflict) => {
-            // 412: really changed on the server - or the ETag only *looks* different (weak `W/` tags, `-gzip`
-            // suffixes, PUT and GET answering in another format). Compare the content: if the server still has
-            // exactly what we last saw, it is no conflict and the save goes through.
-            let same = match webdav::get(server, url) {
-                Ok((stext, _)) => read(&d, "base.txt").map_or(false, |b| b == stext),
-                Err(Error::NotFound) => false,
-                Err(e) => return Err(e),
-            };
-            if !same {
-                return Err(Error::Conflict);
+            // changed on the server meanwhile (or the ETag only looks different): merge and try again
+            let b = base.map(str::to_string).or_else(|| read(&d, "base.txt")).unwrap_or_default();
+            match push(server, url, &b, &text)? {
+                Some((m, e)) => {
+                    store_base(&d, url, &m, e.as_deref());
+                    set_offline(false);
+                    Ok(Put { etag: e, offline: false, merged: (m != text).then_some(m) })
+                }
+                None => {
+                    write(&d, "base.txt", &b);
+                    keep_pending(&text)
+                }
             }
-            let e = webdav::put(server, url, text, None)?;
-            store_base(&d, url, text, e.as_deref());
-            set_offline(false);
-            Ok(Put { etag: e, offline: false, merged: None })
         }
         Err(e) => Err(e),
     }
+}
+
+/// How often a save is repeated when the file changes on the server at the same moment.
+const TRIES: u64 = 6;
+
+/// Bring `local` (made from `base`) to the server: read, merge, write with `If-Match`; somebody else was faster (412) =
+/// read and merge again. Returns the text that is on the server now and its ETag; `Ok(None)` = not reachable.
+fn push(server: &Server, url: &str, base: &str, local: &str) -> Result<Option<(String, Option<String>)>, Error> {
+    let mut refused: Option<String> = None;
+    for n in 1..=TRIES {
+        let (merged, etag) = match webdav::get(server, url) {
+            Ok((text, etag)) => {
+                let merged = merge3(base, local, &text);
+                if merged == text {
+                    return Ok(Some((merged, etag)));
+                }
+                // refused twice although the content stayed the same: the server does not recognise its own ETag
+                // (weak `W/` tags, `-gzip` suffixes), so only the content comparison can protect the other side's changes
+                let same = refused.as_deref() == Some(text.as_str());
+                refused = Some(text);
+                (merged, if same { None } else { etag })
+            }
+            Err(Error::NotFound) => (local.to_string(), None), // the file is gone: written again
+            Err(Error::Offline(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match webdav::put(server, url, &merged, etag.as_deref()) {
+            Ok(e) => return Ok(Some((merged, e))),
+            Err(Error::Conflict) => std::thread::sleep(Duration::from_millis(60 * n + u64::from(std::process::id() % 50))),
+            Err(Error::Offline(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::Conflict)
 }
 
 /// Cheap change check. Also retries a pending sync. `Ok(None)` = unknown / not reachable (= no change).
@@ -427,7 +444,7 @@ pub fn etag(server: &Server, url: &str) -> Result<Option<String>, Error> {
         }
     }
     if pending(url) {
-        return Ok(sync(server, url, None)?.and_then(|g| g.etag));
+        return Ok(sync(server, url)?.and_then(|g| g.etag));
     }
     match webdav::etag(server, url) {
         Err(Error::Offline(_)) => {
@@ -444,48 +461,29 @@ pub fn etag(server: &Server, url: &str) -> Result<Option<String>, Error> {
 }
 
 /// Push the pending local version (merging when the server changed). `Ok(None)` = still unreachable.
-fn sync(server: &Server, url: &str, local_override: Option<&str>) -> Result<Option<Got>, Error> {
+fn sync(server: &Server, url: &str) -> Result<Option<Got>, Error> {
     let d = dir(url);
-    if let Some(t) = local_override {
-        write(&d, "local.txt", t);
-    }
-    let local = read(&d, "local.txt").unwrap_or_default();
-    let (stext, setag) = match webdav::get(server, url) {
-        Ok(x) => x,
-        Err(Error::NotFound) => (String::new(), None),
-        Err(Error::Offline(_)) => {
-            set_offline(true);
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
-    let base = read(&d, "base.txt").unwrap_or_default();
-    let merged = if stext == base || stext == local { local.clone() } else { merge3(&base, &local, &stext) };
-    let etag = if merged != stext {
-        // a 412 right after the GET is an ETag format problem, not a concurrent change: retry unconditionally
-        let r = match webdav::put(server, url, &merged, setag.as_deref()) {
-            Err(Error::Conflict) => webdav::put(server, url, &merged, None),
-            other => other,
-        };
-        match r {
-            Ok(e) => e,
-            Err(Error::Offline(_)) => {
-                set_offline(true);
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        setag
-    };
-    {
+    let (local, base) = {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // a newer save may have arrived while pushing: then it stays pending
-        let still = read(&d, "local.txt").as_deref() == Some(local.as_str());
-        store_base_with(&d, url, &merged, etag.as_deref(), merged != local, still);
+        let base = read(&d, "base.txt").unwrap_or_default();
+        (read(&d, "local.txt").unwrap_or_else(|| base.clone()), base)
+    };
+    let Some((merged, etag)) = push(server, url, &base, &local)? else {
+        set_offline(true);
+        return Ok(None);
+    };
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // a newer save may have arrived while pushing (or the change was undone): it stays pending, based on the pushed version
+    let now = read(&d, "local.txt").unwrap_or_else(|| base.clone());
+    let text = if now == local { merged.clone() } else { merge3(&local, &now, &merged) };
+    let done = text == merged;
+    store_base_with(&d, url, &merged, etag.as_deref(), text != now, done);
+    if !done {
+        write(&d, "local.txt", &text);
+        write(&d, "url.txt", url);
     }
     set_offline(false);
-    Ok(Some(Got { text: merged, etag, offline: false }))
+    Ok(Some(Got { text, etag, offline: false }))
 }
 
 #[cfg(test)]
@@ -498,11 +496,6 @@ mod tests {
         let local = "a\nc\nlocal new\n"; // removed b, added "local new"
         let server = "a\nb\nc\nserver new\n"; // added "server new"
         assert_eq!(merge3(base, local, server), "a\nc\nserver new\nlocal new\n");
-    }
-
-    #[test]
-    fn merge_same_line_added_on_both_sides_once() {
-        assert_eq!(merge3("a\n", "a\nx\n", "a\nx\n"), "a\nx\n");
     }
 
     #[test]

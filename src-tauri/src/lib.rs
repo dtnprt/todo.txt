@@ -19,6 +19,8 @@ mod crypt;
 // offline cache for WebDAV files (pending changes are synced when the server is back)
 #[path = "../../cli/src/davcache.rs"]
 mod davcache;
+#[path = "../../cli/src/merge.rs"]
+mod merge;
 
 use std::collections::HashSet;
 use std::fs;
@@ -793,12 +795,18 @@ async fn webdav_get(entry: String, url: String) -> Result<DavFile, String> {
     .await?
 }
 
-/// Write with `If-Match: etag`; the error text starts with `conflict:` when the file changed meanwhile.
+/// Three-way merge of the changes base -> each of `locals` into `server` (the open list and its undo steps).
 #[tauri::command]
-async fn webdav_put(entry: String, url: String, text: String, etag: Option<String>) -> Result<DavPut, String> {
+fn merge_lists(base: String, locals: Vec<String>, server: String) -> Vec<String> {
+    locals.iter().map(|l| merge::merge3(&base, l, &server)).collect()
+}
+
+/// Write with `If-Match: etag`; with `base` (the text that was read) changes made meanwhile are merged. The error text starts with `conflict:` when the file changed meanwhile.
+#[tauri::command]
+async fn webdav_put(entry: String, url: String, text: String, etag: Option<String>, base: Option<String>) -> Result<DavPut, String> {
     blocking(move || {
         let s = server(&entry)?;
-        davcache::put(&s, &url, &text, etag.as_deref()).map(|p| DavPut { etag: p.etag, offline: p.offline, merged: p.merged }).map_err(|e| match e {
+        davcache::put(&s, &url, &text, etag.as_deref(), base.as_deref()).map(|p| DavPut { etag: p.etag, offline: p.offline, merged: p.merged }).map_err(|e| match e {
             webdav::Error::Conflict => format!("conflict: {e}"),
             e => e.to_string(),
         })
@@ -1000,6 +1008,7 @@ pub fn run() {
                 webdav_list,
                 webdav_get,
                 webdav_put,
+                merge_lists,
                 webdav_etag,
                 webdav_state,
                 webdav_cache_active,
@@ -1054,6 +1063,7 @@ pub fn run() {
                 webdav_list,
                 webdav_get,
                 webdav_put,
+                merge_lists,
                 webdav_etag,
                 webdav_state,
                 webdav_cache_active,

@@ -192,6 +192,7 @@ function persist() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify({
       lines: state.browserList && webEncrypt ? null : state.lines, browserList: state.browserList, opened: state.opened, fileName: state.fileName, path: state.path, folder: isTauri ? state.folder : null, dirty: state.dirty,
+      base: state.dirty && isTauri && isRemote(state.path) ? diskText : null,   // unsaved changes are merged at the next start
       sort: state.sort, showDone: state.showDone, sidebar: state.sidebar, calendar: state.calendar, minimal: state.minimal, statusBar: state.statusBar, scrollbars: state.scrollbars, hideInput: state.hideInput, touchBar: state.touchBar, showDates: state.showDates, wrapInput: state.wrapInput, cornerName: state.cornerName, theme: state.theme,
     }));
   } catch { /* storage unavailable or full: ignore */ }
@@ -216,6 +217,7 @@ function restore() {
     state.fileName = s.fileName || 'todo.txt';
     if (isTauri && Array.isArray(s.opened)) state.opened = s.opened.filter((p) => typeof p === 'string' && p);
     state.dirty = !!s.dirty;
+    if (state.dirty && typeof s.base === 'string') diskText = s.base;
     state.path = isTauri && typeof s.path === 'string' ? s.path : null;
     state.folder = isTauri && typeof s.folder === 'string' && !(isAndroid && !isRemote(s.folder)) ? s.folder : null;   // Android: only WebDAV folders (no folder picker for local ones)
     state.sort = s.sort || 'priority';
@@ -359,28 +361,35 @@ async function readAny(p) {
 /** Write a local or WebDAV file; for WebDAV the new ETag is remembered. */
 async function writeAny(p, text) {
   await beforeFirstWrite(p);
-  if (!isRemote(p)) return writeLocal(p, text);
+  if (!isRemote(p)) { await writeLocal(p, text); return text; }
   const entry = davEntry(p);
   if (!entry) throw new Error('No WebDAV server is configured for this address (Settings → WebDAV).');
-  let r;
-  try {
-    r = await withUnlock(() => invoke('webdav_put', { entry, url: p, text, etag: davEtag }));
-  } catch (e) {
-    if (!String(e).startsWith('conflict:')) throw e;
-    if (!(await uiConfirm('The file was changed on the server meanwhile.\nOverwrite it with your version? (Cancel keeps the server version; use File → Reload from disk to load it.)'))) throw Object.assign(new Error('not saved'), { name: 'AbortError' });
-    r = await invoke('webdav_put', { entry, url: p, text, etag: null });
-  }
+  // `base` = the version this list was made from: what others changed since then is merged, never overwritten
+  const r = await withUnlock(() => invoke('webdav_put', { entry, url: p, text, etag: davEtag, base: diskText }));
+  if (p !== state.path) return text;   // another file was opened meanwhile
   davEtag = r.etag;
-  if (r.merged != null) {
-    // the server had changed while we were offline: the offline cache merged both versions
-    const newLines = T.parseFile(r.merged);
-    const diff = lineDiff(state.lines, newLines);
-    commit(newLines);
-    diskText = r.merged;
-    persist(); render();
-    showServerDiff(diff, false);
-  }
   refreshDavState();
+  if (r.merged == null) return text;
+  await takeServerVersion(text, r.merged);
+  return r.merged;
+}
+
+/**
+ * The list on the server changed from `base` to `text`: put that change into the open list and into its undo steps.
+ * Own unsaved changes stay, and undo only takes back own changes (else the next save would remove what others added).
+ */
+async function takeServerVersion(base, text) {
+  for (;;) {
+    const lines = state.lines, undo = state.undo;
+    const mine = T.serializeFile(lines);
+    const merged = await invoke('merge_lists', { base, locals: [mine, ...undo.map((u) => T.serializeFile(u))], server: text });
+    if (state.lines !== lines || state.undo !== undo || state.undo.length !== merged.length - 1) continue;   // changed while merging: once more
+    const now = merged.map((t) => T.parseFile(t));
+    state.lines = now[0];
+    state.undo = now.slice(1);
+    state.dirty = T.serializeFile(now[0]) !== T.serializeFile(T.parseFile(text));
+    return;
+  }
 }
 
 /** Offline cache state of the open WebDAV file (status bar): {offline, pending: [removed, added] | null}. */
@@ -1414,11 +1423,20 @@ async function save({ as = false } = {}) {
         state.path = p;
         state.fileName = baseName(p);
         davEtag = null;
+        diskText = null;
         rememberFile(p, true);
       }
-      await writeAny(p, text);
-      diskText = text;
-      if (!isRemote(p)) gitChanged(baseName(p));
+      const written = await writeAny(p, text);
+      if (state.path !== p) return;
+      diskText = written;
+      if (isRemote(p)) {
+        // typed / checked off while the server was answering: still to be saved
+        state.dirty = T.serializeFile(state.lines) !== T.serializeFile(T.parseFile(written));
+        persist();
+        if (state.editing === null) render();
+        return;
+      }
+      gitChanged(baseName(p));
     } else if (state.browserList && !as) {
       await writeBrowserList(state.browserList, text);
     } else if (hasFSA) {
@@ -1503,7 +1521,7 @@ async function readForMove(p) {
   return { text: exists ? await readLocal(p) : '', etag: null };
 }
 async function writeForMove(p, text, r) {
-  if (isRemote(p)) await invoke('webdav_put', { entry: r.entry, url: p, text, etag: r.etag });
+  if (isRemote(p)) await invoke('webdav_put', { entry: r.entry, url: p, text, etag: r.etag, base: r.etag ? r.text : null });
   else await writeLocal(p, text);
 }
 
@@ -1626,6 +1644,7 @@ async function checkExternalChange(manual = false) {
   try {
     const text = await readCurrent();
     if (text === null) return;
+    const before = diskText;
     const first = diskText === null; // path restored from the last session: no baseline yet
     if (!manual && text === diskText) return;
     diskText = text;
@@ -1633,6 +1652,12 @@ async function checkExternalChange(manual = false) {
     if (same) return;
     if (first && !manual && state.dirty) return; // keep unsaved work from last session
     const remote = !!state.path && isRemote(state.path);
+    if (remote && !first) {   // both sides' changes, without asking
+      await takeServerVersion(before, text);
+      persist();
+      render();
+      return;
+    }
     const newLines = T.parseFile(text);
     const diff = remote ? lineDiff(state.lines, newLines) : null;
     const wasDirty = state.dirty;
@@ -1782,6 +1807,7 @@ const dav = createWebdav({
     state.path = url;
     state.fileName = davName(url);
     davEtag = null;
+    diskText = null;   // written as it is, no merging with a file of that name
     rememberFile(url, true);
     await save();
   },
@@ -2290,13 +2316,13 @@ function noteForInput(input) {
 
 // ---------- derived data ----------
 
-function visibleTasks() {
+function visibleTasks(withDone = state.showDone) {
   const f = state.filter;
   const q = f.q.trim().toLowerCase();
   let items = [];
   state.lines.forEach((raw, i) => {
     const t = T.parse(raw);
-    if (!state.showDone && t.done) return;
+    if (!withDone && t.done) return;
     if (f.project.length && !f.project.some((p) => t.projects.includes(p))) return;
     if (f.context.length && !f.context.some((c) => t.contexts.includes(c))) return;
     if (f.priority.length && !f.priority.includes(t.priority)) return;
@@ -2489,7 +2515,10 @@ function renderTask({ i, t }, idx) {
       state.editing = null;
       const v = T.normalizeDue(T.fixPriorityCase(input.value.trim()));
       if (!save || v === t.raw) return render();
-      if (v === '') removeLine(i); else replaceLine(i, v);
+      // the list may have changed on the server while typing: find the line by its text
+      const at = state.lines[i] === t.raw ? i : state.lines.indexOf(t.raw);
+      if (at < 0) { if (v !== '') commit([...state.lines, v]); else render(); return; }
+      if (v === '') removeLine(at); else replaceLine(at, v);
     };
     const helper = buildEditHelper(input, t);
     const upd = () => helper.update();
@@ -2561,6 +2590,13 @@ function renderTask({ i, t }, idx) {
     li.append(el('span', { className: 'slot' }, grip, el('span', { className: 'lineno', title: `Line ${i + 1}` }, String(i + 1))), cb, pri, body, actions);
   } else li.append(grip, cb, pri, body, actions);
   return li;
+}
+
+/** Row in the list with the checkbox that shows / hides the completed tasks (same setting as F3). */
+function doneRow(n) {
+  const cb = el('input', { type: 'checkbox', checked: state.showDone });
+  cb.onchange = () => { state.showDone = cb.checked; persist(); render(); };
+  return el('li', { className: 'done-row' }, el('label', {}, cb, ` Show completed (${n})`));
 }
 
 function render() {
@@ -2662,7 +2698,14 @@ function render() {
   const items = visibleTasks();
   const list = $('#list');
   viewItems = items;
-  list.replaceChildren(...items.map((it, k) => renderTask(it, k)));
+  const rows = items.map((it, k) => renderTask(it, k));
+  const nDone = visibleTasks(true).filter((x) => x.t.done).length;   // completed tasks that match the filter, shown or not
+  if (nDone) {
+    // checkbox between the open and the completed tasks (sorted by file they are mixed: at the end)
+    const at = state.sort === 'file' ? -1 : items.findIndex((x) => x.t.done);
+    rows.splice(at < 0 ? rows.length : at, 0, doneRow(nDone));
+  }
+  list.replaceChildren(...rows);
 
   const open = state.lines.filter((l) => !T.parse(l).done).length;
   const f = state.filter;
@@ -2847,8 +2890,18 @@ function clearDropMarks() {
 }
 
 function dropPoint(e) {
-  const li = e.target.closest('.task');
+  const row = e.target.closest('.done-row');
+  let li = row ? row.previousElementSibling : e.target.closest('.task');   // on the "Show completed" row = after the last open task
+  if (row && li && li.getBoundingClientRect().bottom > row.getBoundingClientRect().top + 2) {   // ... unless the row floats over other entries
+    const r = row.getBoundingClientRect();
+    li = document.elementsFromPoint(r.left + r.width / 2, e.clientY).map((x) => x.closest('#list .task')).find(Boolean);
+    if (!li || li.dataset.idx === undefined) return null;
+    const b = li.getBoundingClientRect();
+    const after = e.clientY > b.top + b.height / 2;
+    return { li, after, pos: +li.dataset.idx + (after ? 1 : 0) };
+  }
   if (!li || li.dataset.idx === undefined) return null;
+  if (row) return { li, after: true, pos: +li.dataset.idx + 1 };
   const r = li.getBoundingClientRect();
   const after = e.clientY > r.top + r.height / 2;
   return { li, after, pos: +li.dataset.idx + (after ? 1 : 0) };

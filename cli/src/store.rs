@@ -66,6 +66,8 @@ pub struct Store {
     crlf: bool,
     /// WebDAV: ETag of the version that was read (a save only succeeds if it is still current).
     etag: RefCell<Option<String>>,
+    /// WebDAV: the text of that version, for merging when the file changed meanwhile (None = new file).
+    base: RefCell<Option<String>>,
 }
 
 /// The server a remote path (`https://...`) belongs to.
@@ -106,9 +108,9 @@ impl Store {
             Ok((text, etag)) => {
                 let crlf = text.contains("\r\n");
                 let lines = text.lines().map(str::to_string).collect();
-                Ok(Store { lines, crlf, etag: RefCell::new(etag) })
+                Ok(Store { lines, crlf, etag: RefCell::new(etag), base: RefCell::new(Some(text)) })
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Store { lines: Vec::new(), crlf: cfg!(windows) && !webdav::is_remote(&path.to_string_lossy()), etag: RefCell::new(None) }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Store { lines: Vec::new(), crlf: cfg!(windows) && !webdav::is_remote(&path.to_string_lossy()), etag: RefCell::new(None), base: RefCell::new(None) }),
             Err(e) => Err(e),
         }
     }
@@ -128,11 +130,19 @@ impl Store {
                     let _ = webdav::set_remote_file_policy(&server, &url, enc);
                 }
             }
-            let r = crate::davcache::put(&server, &path.to_string_lossy(), &self.text(), self.etag.borrow().as_deref()).map_err(other)?;
+            let r = crate::davcache::put(&server, &path.to_string_lossy(), &self.text(), self.etag.borrow().as_deref(), self.base.borrow().as_deref()).map_err(other)?;
             *self.etag.borrow_mut() = r.etag;
+            *self.base.borrow_mut() = Some(r.merged.unwrap_or_else(|| self.text()));
             return Ok(());
         }
         save_lines(path, &self.lines, self.crlf)
+    }
+
+    /// WebDAV: the content after the last save, if it was merged with changes of others (then it differs from `lines`).
+    pub fn merged(&self) -> Option<Vec<String>> {
+        let b = self.base.borrow();
+        let t = b.as_ref()?;
+        (*t != self.text()).then(|| t.lines().map(str::to_string).collect())
     }
 
     /// The file content as it would be written.

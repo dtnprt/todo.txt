@@ -731,6 +731,9 @@ pub fn convert_dir(dir: &Path, old: Option<&str>, new: Option<&str>) -> Result<u
 mod tests {
     use super::*;
 
+    /// The session password is global: tests that set it run one after the other.
+    static ONE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn roundtrip_and_header() {
         let s = seal("(A) buy milk +home\nx 2026-01-01 done\n", "correct horse").unwrap();
@@ -801,6 +804,7 @@ mod tests {
 
     #[test]
     fn policy_decides_what_is_written() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("todo-policy-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("notes")).unwrap();
@@ -833,6 +837,7 @@ mod tests {
 
     #[test]
     fn convert_files() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("todo-crypt-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("notes")).unwrap();
         std::fs::write(dir.join("a.txt"), "(A) one\n").unwrap();

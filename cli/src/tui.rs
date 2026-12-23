@@ -334,6 +334,23 @@ impl App {
         self.git_status = self.folder.as_deref().and_then(git::status);
     }
 
+    /// After lines moved: the selection stays on the same entry, not on the same line number.
+    fn reselect(&mut self, raw: Option<String>) {
+        if let Some(i) = raw.and_then(|r| self.store.lines.iter().position(|l| *l == r)) {
+            self.sel_line = Some(i);
+        }
+        self.reload_view();
+    }
+
+    /// The changes of others (`old` -> `new`) go into the undo steps too: undo must only take back own changes, else
+    /// the next save would remove what the others added.
+    fn rebase_undo(&mut self, old: &str, new: &str) {
+        let crlf = self.store.crlf();
+        for u in &mut self.undo {
+            *u = crate::merge::merge3(old, &crate::store::render(u, crlf), new).lines().map(str::to_string).collect();
+        }
+    }
+
     /// Reload the file when another program changed it (the TUI saves every change at once, so
     /// there is never unsaved work). The reload is an undoable step.
     fn check_external(&mut self) {
@@ -345,11 +362,19 @@ impl App {
         if text == self.disk_text {
             return;
         }
-        self.disk_text = text;
+        let before = std::mem::replace(&mut self.disk_text, text);
+        let selected = self.sel_line.and_then(|i| self.store.lines.get(i).cloned());
         if let Ok(new) = Store::load(&self.path) {
             if new.lines != self.store.lines {
                 let old = std::mem::replace(&mut self.store, new);
                 // Another app's change is applied silently (no diff popup); the status message tells it.
+                if crate::webdav::is_remote(&self.path.to_string_lossy()) {
+                    let now = self.store.text();
+                    self.rebase_undo(&before, &now);
+                    self.reselect(selected);
+                    self.msg = Some("The list was changed on the server: updated".into());
+                    return;
+                }
                 self.undo.push(old.lines);
                 if self.undo.len() > 200 {
                     self.undo.remove(0);
@@ -731,6 +756,14 @@ impl App {
     fn save(&mut self) {
         match self.store.save(&self.path) {
             Ok(()) => {
+                if let Some(lines) = self.store.merged().filter(|_| crate::webdav::is_remote(&self.path.to_string_lossy())) {
+                    // somebody else changed the list at the same time: show both changes
+                    let mine = self.store.text();
+                    self.rebase_undo(&mine, &crate::store::render(&lines, self.store.crlf()));
+                    let selected = self.sel_line.and_then(|i| self.store.lines.get(i).cloned());
+                    self.store.lines = lines;
+                    self.reselect(selected);
+                }
                 self.disk_text = self.store.text();
                 if crate::davcache::is_offline() && crate::webdav::is_remote(&self.path.to_string_lossy()) {
                     self.msg = Some("Server not reachable: saved in the offline cache, synced when it is back".into());

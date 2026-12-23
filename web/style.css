@@ -702,3 +702,11 @@ body.nostatus.drawer-open .sidebar, body.minimal.drawer-open .sidebar { bottom: 
 body.drawer-open .sidebar { border-radius: 0 var(--win-radius, 8px) var(--win-radius, 8px) 0; border: 1px solid var(--line); border-left: 0; }
 body.drawer-open #scrim { top: 56px; bottom: 28px; }
 body.minimal.drawer-open #scrim, body.nostatus.drawer-open #scrim { top: 0; bottom: 0; }
+
+/* checkbox row between the open and the completed tasks: show / hide the completed ones */
+.done-row { list-style: none; border-bottom: 1px solid var(--line); position: sticky; bottom: 0; z-index: 2; box-shadow: 0 -1px 0 var(--line);
+  background: linear-gradient(var(--panel), var(--panel)), var(--bg); }   /* stays at the lower edge of the list until its own place is in view; opaque also with translucent panels */
+#list:has(.done-row), #listWrap:has(.done-row) { scroll-padding-bottom: 46px; }
+.done-row:last-child { border-bottom: 0; }
+.done-row label { display: flex; align-items: center; gap: 8px; padding: 8px 14px; color: var(--muted); font-size: .9em; cursor: pointer; }
+body.android .done-row label { min-height: 44px; box-sizing: border-box; }
