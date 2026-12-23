@@ -630,6 +630,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             None => last.clone().unwrap_or_else(config::default_todo_file),
         },
     };
+    // a file in one of the WebDAV folders in use (`folders=`): that folder is the active one
+    if folder.is_none() {
+        folder = cfg.mount_of(&path);
+    }
     // `-f FILE` outside the folder of the remembered file (e.g. a todo.txt in another git repository) is used for
     // this run only: not stored as `file=`, not added to the known files. Use `todo -F PATH` or `--keep` to remember it.
     let path_is_remote = webdav::is_remote(&path.to_string_lossy());

@@ -248,6 +248,8 @@ input[type=checkbox]::after { content: ""; width: 4px; height: 8px; margin-top: 
 input[type=checkbox]:checked::after { visibility: visible; }
 
 /* folder header in the file list */
+#fileList .file-row .file-head { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#fileList .file-head small { margin-left: 8px; text-transform: none; letter-spacing: 0; opacity: .8; }
 #fileList .file-head { padding: 6px 12px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
 
 /* due: soon (yellow) -> today (orange) -> overdue (red); rows get a marker stripe */
@@ -379,6 +381,11 @@ body.android .win-sub { display: none; }
 .touchbar .tb:hover { background: var(--hover); }
 .touchbar .tb:active { border-color: var(--accent); }
 .touchbar .tb-add { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.touchbar .tb[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+/* phones: all buttons fit; on very narrow ones the row scrolls and Add stays visible */
+body.android .touchbar { gap: 4px; }
+body.android .touchbar .tb { padding: 0 8px; }
+body.android .touchbar .tb-add { position: sticky; right: 0; }
 .touchbar .tb-p { min-width: 44px; padding: 0; }
 .touchbar .tb i { display: block; line-height: 1; }
 .tb-pop { position: fixed; z-index: 60; display: flex; gap: 4px; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); box-shadow: 0 6px 24px rgba(0,0,0,.3); }
@@ -675,6 +682,9 @@ body.android .composer { position: relative; bottom: auto; flex: none; margin-to
 
 /* Android: entries follow the finger while swiping (done / edit) */
 body.android #list .task { transition: transform .15s ease; touch-action: pan-y; }
+/* long press: picked up (release = parent for sub-entries, drag = move) */
+body.android #list .task.picked { background-color: var(--hover); outline: 2px solid var(--accent); outline-offset: -2px; }
+body.android #list .task.touch-drag { position: relative; z-index: 5; opacity: .85; pointer-events: none; }
 
 /* desktop: the filter button (sidebar off) opens the filters as a drawer from the left */
 body.drawer-open .sidebar { position: fixed !important; top: 56px; bottom: 28px; left: 0; width: min(82vw, 320px); max-height: none !important; overflow: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 16px 14px; margin-left: 0 !important; z-index: 25; color: var(--text); font: inherit; border-radius: 0 var(--win-radius) var(--win-radius) 0; box-shadow: 0 0 30px rgba(0,0,0,.4); }

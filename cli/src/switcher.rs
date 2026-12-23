@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 enum Target {
     /// A todo file; the folder is set when it lies in the current folder (folder mode stays on).
     File(PathBuf, Option<PathBuf>),
+    /// A WebDAV folder in use: Enter uses it, Del takes it out of the list.
+    Mount(PathBuf),
     /// Browse this WebDAV server (`USER@URL`).
     Server(String),
     /// Type a path, folder or URL.
@@ -51,7 +53,7 @@ fn build(cfg: &Config, current: &Path) -> Vec<Item> {
         if seen.contains(&p) {
             return;
         }
-        let fold = folder.clone().filter(|d| folder::parent_of(&p).as_deref() == Some(d.as_path()));
+        let fold = folder.clone().filter(|d| folder::parent_of(&p).as_deref() == Some(d.as_path())).or_else(|| cfg.mount_of(&p));
         items.push(Item { label, current: p == current, target: Target::File(p.clone(), fold) });
         seen.push(p);
     };
@@ -62,8 +64,17 @@ fn build(cfg: &Config, current: &Path) -> Vec<Item> {
             push_file(&mut items, p, l);
         }
     }
+    for d in cfg.folders.iter().filter(|d| Some(*d) != folder.as_ref()) {
+        for p in folder::list_txt_files(d) {
+            let l = p.display().to_string();
+            push_file(&mut items, p, l);
+        }
+    }
     for p in &cfg.files {
         push_file(&mut items, p.clone(), p.display().to_string());
+    }
+    for d in &cfg.folders {
+        items.push(Item { label: format!("WebDAV folder: {}", d.display()), target: Target::Mount(d.clone()), current: false });
     }
     for s in &cfg.webdav {
         items.push(Item { label: format!("WebDAV: {s}  (browse…)"), target: Target::Server(s.clone()), current: false });
@@ -204,7 +215,8 @@ fn resolve_path(text: &str, cfg: &Config) -> Result<(PathBuf, Option<PathBuf>), 
         if folder::is_remote_dir(&p) {
             return Ok((folder::pick_file(&p, cfg.file.as_deref()), Some(p)));
         }
-        return Ok((p, None));
+        let mount = cfg.mount_of(&p);
+        return Ok((p, mount));
     }
     let p = std::path::absolute(text)?;
     if p.is_dir() {
@@ -277,6 +289,15 @@ pub fn run(arg: &str, current: &Path) -> Result<(), Box<dyn Error>> {
                 return Ok(());
             }
             Pick::Remove(i) => {
+                if let Target::Mount(d) = &items[i].target {
+                    let d = d.clone();
+                    config::update(|c| {
+                        c.folders.retain(|f| *f != d);
+                        if c.folder.as_ref() == Some(&d) {
+                            c.folder = None; // its file stays in use, on its own
+                        }
+                    });
+                }
                 if let Target::File(p, _) = &items[i].target {
                     if items[i].current {
                         println!("The file in use cannot be forgotten.");
@@ -288,6 +309,7 @@ pub fn run(arg: &str, current: &Path) -> Result<(), Box<dyn Error>> {
             }
             Pick::Item(i) => match items[i].target.clone() {
                 Target::File(p, f) => return Ok(apply(p, f)),
+                Target::Mount(d) => return Ok(apply(folder::pick_file(&d, cfg.file.as_deref()), Some(d))),
                 Target::Server(s) => match browse(&cfg, &s) {
                     Ok(Some(url)) => {
                         let (p, f) = resolve_path(&url, &cfg)?; // a URL ending with `/` = a whole folder

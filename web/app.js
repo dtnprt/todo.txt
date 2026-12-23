@@ -148,6 +148,7 @@ const state = {
   files: [],            // known file paths (desktop; `files=` JSON array in todo.cfg)
   folder: null,         // folder mode: folder path (desktop) or folder name (browser, see dirHandle)
   dirHandle: null,      // FileSystemDirectoryHandle of the folder (browser, File System Access API)
+  mounts: [],           // WebDAV folders in use (`folders=` in todo.cfg); all of them are listed in the file menu, `folder` is the active one
   folderFiles: [],      // visible *.txt file names in the folder
   git: null,            // desktop + folder mode: settings of .todo-git.cfg (see git_info), else null
   davState: null,      // WebDAV offline cache state (status bar), null when not a remote file
@@ -287,15 +288,34 @@ function toggleParent(i) {
 function markParent() {
   const p = parentIndex();
   document.querySelectorAll('#list .task').forEach((li) => li.classList.toggle('parent-sel', +li.dataset.line === p));
+  syncSubBtn();
+}
+/** Sub-entry button of the touch toolbar: pressed while a parent is selected or the typed text starts with a dash. */
+function syncSubBtn() {
+  const b = $('#subBtn');
+  if (b) b.setAttribute('aria-pressed', String(parentIndex() >= 0 || /^\s*-/.test(composer.addText)));
+}
+/** Touch: back to the add bar after a parent was picked (keyboard open, picked entry still in view). */
+function typeSubEntry() {
+  if (parentIndex() < 0) return;
+  if (composer.mode !== 'add') composer.setMode('add');
+  if (state.minimal) document.body.classList.add('show-input');
+  $('#addInput').focus();
+  setTimeout(() => document.querySelector('#list .task.parent-sel')?.scrollIntoView({ block: 'nearest' }), 350);   // the keyboard has shortened the list by then
 }
 /** Add a typed task: below the selected parent (one level deeper) or at the end of the list. */
 function addTask(text) {
   let line = T.withCreationDate(T.normalizeDue(T.fixPriorityCase(text)));
   const p = parentIndex();
-  if (p < 0) return commit([...state.lines, line]);
+  if (p < 0) { commit([...state.lines, line]); return revealLine(state.lines.length - 1); }
   line = T.withLevel(line, T.levelOf(state.lines[p]) + 1);
   const at = T.subtreeEnd(state.lines, p) + 1;
   commit([...state.lines.slice(0, at), line, ...state.lines.slice(at)]);
+  revealLine(at);
+}
+/** Scroll the list to the entry of line `i` (nothing happens when a filter hides it). */
+function revealLine(i) {
+  document.querySelector(`#list .task[data-line="${i}"]`)?.scrollIntoView({ block: 'nearest' });
 }
 /** Add several entries at once ({level, text}), as one undo step: at the end, or below the selected parent (one level deeper). */
 function addTasks(items) {
@@ -306,9 +326,10 @@ function addTasks(items) {
     const line = T.withCreationDate(T.normalizeDue(T.fixPriorityCase(it.text)));
     return T.withLevel(line, p < 0 ? it.level : Math.min(T.MAX_LEVEL, base + it.level - min));
   });
-  if (p < 0) return commit([...state.lines, ...made]);
+  if (p < 0) { const first = state.lines.length; commit([...state.lines, ...made]); return revealLine(first); }
   const at = T.subtreeEnd(state.lines, p) + 1;
   commit([...state.lines.slice(0, at), ...made, ...state.lines.slice(at)]);
+  revealLine(at);
 }
 const removeLine = (i) => {
   const gone = state.lines[i];
@@ -1187,13 +1208,14 @@ function leaveFolder() {
 }
 
 /** Refresh state.folderFiles: visible (not hidden) *.txt files, minus the note files. True if changed. */
+const txtNames = (items) => items.filter((i) => !i.is_dir && /\.txt$/i.test(i.name) && !i.name.startsWith('.')).map((i) => i.name)
+  .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
 async function listFolder() {
   let names = null;
   try {
     if (isTauri && state.folder && isRemote(state.folder)) {
       const items = await invoke('webdav_list', { entry: davEntry(state.folder), url: state.folder });
-      names = items.filter((i) => !i.is_dir && /\.txt$/i.test(i.name) && !i.name.startsWith('.')).map((i) => i.name)
-        .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+      names = txtNames(items);
     } else if (isTauri && state.folder) {
       names = await invoke('list_txt_files', { dir: state.folder });
     } else if (state.dirHandle) {
@@ -1245,9 +1267,56 @@ async function switchFolderFile(name) {
 }
 
 /** WebDAV folder mode: a folder URL on a server (all its .txt files can be switched between). */
+const normUrl = (u) => u.replace(/\/+$/, '');
+const mountFiles = {};   // url of a mounted folder -> its .txt names (null = not reachable)
+/** The mounted WebDAV folder that directly contains the file `p`. */
+const mountOf = (p) => (isRemote(p) ? state.mounts.find((m) => normUrl(m) === normUrl(davParent(p))) : undefined);
+function addMount(url) {
+  if (state.mounts.some((m) => normUrl(m) === normUrl(url))) return;
+  state.mounts.push(url);
+  setCfg('folders', JSON.stringify(state.mounts));
+}
+/** Take a WebDAV folder out of the file menu (nothing is deleted; an open file of it stays open). */
+function removeMount(url) {
+  state.mounts = state.mounts.filter((m) => m !== url);
+  delete mountFiles[url];
+  state.opened = state.opened.filter((p) => p === state.path || !isRemote(p) || normUrl(davParent(p)) !== normUrl(url));
+  setCfg('folders', JSON.stringify(state.mounts));
+  if (state.folder && normUrl(state.folder) === normUrl(url)) leaveFolder();
+  persist();
+  render();
+}
+/** Read the file lists of all mounted folders (each on its own: an unreachable server does not hold up the others). */
+function listMounts() {
+  if (!isTauri) return;
+  for (const url of state.mounts) {
+    const entry = davEntry(url);
+    const done = (names) => {
+      if (JSON.stringify(names) === JSON.stringify(mountFiles[url])) return;
+      mountFiles[url] = names;
+      renderFileList();
+    };
+    if (!entry) { done(null); continue; }
+    invoke('webdav_list', { entry, url }).then((items) => done(txtNames(items)), () => { if (!mountFiles[url]) done(null); });
+  }
+}
+/** Folder mode for the file `p`: its mounted folder becomes the active one, any other file is opened on its own. */
+async function enterFolderOf(p) {
+  const m = mountOf(p);
+  if (!m) return leaveFolder();
+  if (state.folder && normUrl(state.folder) === normUrl(m)) return;
+  state.folder = m;
+  state.dirHandle = null;
+  state.git = null;
+  state.folderFiles = mountFiles[m] || [];
+  setCfg('folder', m);
+  await listFolder();
+}
+
 async function openFolderUrl(url) {
   if (!(await confirmDiscard())) throw new Error('cancelled');
   state.folder = url.endsWith('/') ? url : `${url}/`;
+  addMount(state.folder);
   state.dirHandle = null;
   state.git = null;
   setCfg('folder', state.folder);
@@ -1603,6 +1672,7 @@ async function followLastFile() {
     let files = [];
     try { files = JSON.parse(get('files') || '[]'); } catch { /* ignore */ }
     const folder = get('folder');
+    try { const a = JSON.parse(get('folders') || 'null'); if (Array.isArray(a)) state.mounts = a.filter((x) => typeof x === 'string' && isRemote(x)); } catch { /* ignore */ }
     const inFolder = !!folder && norm(last).startsWith(norm(folder) + '/');
     if (!(inFolder || files.some((f) => norm(f) === norm(last)) || norm(get('file')) === norm(last))) return;   // unknown file: not followed
     const r = await readAny(last);
@@ -1703,12 +1773,12 @@ const dav = createWebdav({
   openUrl: async (url) => {
     if (!(await confirmDiscard())) throw new Error('cancelled');
     const r = await readAny(url);
-    leaveFolder();
+    await enterFolderOf(url);
     loadText(r.text, davName(url), null, url, r.etag);
     rememberFile(url);
   },
   saveAs: async (url) => {
-    leaveFolder();
+    await enterFolderOf(url);
     state.path = url;
     state.fileName = davName(url);
     davEtag = null;
@@ -1723,8 +1793,8 @@ const davFileName = (p) => (isRemote(p) ? davName(p) : baseName(p));
 async function switchFile(p) {
   if (p === state.path || !(await confirmDiscard())) return;
   try {
-    leaveFolder();
     const r = await readAny(p);
+    await enterFolderOf(p);
     loadText(r.text, davFileName(p), null, p, r.etag);
     rememberFile(p, true);
   } catch (e) {
@@ -1748,18 +1818,39 @@ function removeFromFiles(p) {
 
 function renderFileList() {
   const btn = $('#fileDd .file-btn');
-  const canFolder = (isTauri && !isAndroid) || hasDirPicker;
+  const canFolder = !isAndroid && (isTauri || hasDirPicker);
   btn.disabled = !(isTauri || canFolder);
   const menu = $('#fileList');
   if (btn.disabled) return;
   const tick = () => el('span', { className: 'tick' }, el('i', { className: 'fa-solid fa-check' }));
   let rows = [];
-  if (state.folder) {
+  // every WebDAV folder in use, with its files; then a local folder; then the other open files
+  const mounts = isTauri ? state.mounts : [];
+  const isActive = (m) => !!state.folder && normUrl(m) === normUrl(state.folder);
+  for (const m of mounts) {
+    const rm = el('button', { className: 'file-rm', title: 'Remove this folder from the menu (nothing is deleted)', onclick: () => removeMount(m) }, el('i', { className: 'fa-solid fa-xmark' }));
+    rm.dataset.keep = '';
+    rm.setAttribute('aria-label', 'Remove this folder from the menu');
+    if (rows.length) rows.push(el('hr', { className: 'file-sep' }));
+    rows.push(el('div', { className: 'file-row' }, el('div', { className: 'file-head', title: m },
+      el('i', { className: 'fa-solid fa-cloud' }), ' ', davName(m) || davHost(m), el('small', {}, davHost(m))), rm));
+    const names = isActive(m) && state.folderFiles.length ? state.folderFiles : mountFiles[m];
+    for (const name of names || []) {
+      const p = davJoin(m, name);
+      const pick = el('button', { className: 'file-pick', title: p, onclick: () => switchFile(p) }, tick(), el('i', { className: 'fa-solid fa-cloud file-kind' }), name);
+      pick.setAttribute('role', 'menuitemradio');
+      pick.setAttribute('aria-checked', String(!!state.path && normUrl(state.path) === normUrl(p)));
+      rows.push(el('div', { className: 'file-row' }, pick));
+    }
+    if (!names || !names.length) rows.push(el('div', { className: 'side-empty' }, names ? 'No .txt files' : names === null ? 'Not reachable' : 'Loading…'));
+  }
+  if (rows.length && state.folder && !mounts.some(isActive)) rows.push(el('hr', { className: 'file-sep' }));
+  if (state.folder && !mounts.some(isActive)) {
     // the icon says where the folder lives: cloud (WebDAV), git or local
     const fkind = isRemote(state.folder) ? 'cloud' : (isTauri && state.git && state.git.repo ? 'git' : 'local');
     const fname = isRemote(state.folder) ? (davName(state.folder) || davHost(state.folder)) : baseName(state.folder.replace(/[\\/]+$/, ''));
-    rows = [el('div', { className: 'file-head', title: `${KIND_LABEL[fkind]}: ${state.folder}` },
-      el('i', { className: `fa-solid fa-${KIND_ICON[fkind]}` }), ' ', fname)];
+    rows.push(el('div', { className: 'file-head', title: `${KIND_LABEL[fkind]}: ${state.folder}` },
+      el('i', { className: `fa-solid fa-${KIND_ICON[fkind]}` }), ' ', fname));
     for (const name of state.folderFiles) {
       const pick = el('button', { className: 'file-pick', title: `${KIND_LABEL[fkind]}: ${name}`, onclick: () => switchFolderFile(name) }, tick(), el('i', { className: `fa-solid fa-${KIND_ICON[fkind]} file-kind` }), name);
       pick.setAttribute('role', 'menuitemradio');
@@ -1767,9 +1858,11 @@ function renderFileList() {
       rows.push(el('div', { className: 'file-row' }, pick));
     }
     if (!state.folderFiles.length) rows.push(el('div', { className: 'side-empty' }, 'No .txt files'));
-  } else if (isTauri) {
+  }
+  if (isTauri) {
     // cloud, git and local files, separated by lines; every entry carries the icon of where it lives
-    const files = menuPaths();
+    const inLocal = (p) => localFolder() && dirOf(p) === dirOf(joinPath(state.folder, 'x'));
+    const files = menuPaths().filter((p) => !mountOf(p) && !inLocal(p));
     const fileRow = (p) => {
       const cur = p === state.path;
       const k = kindOf(p);
@@ -1802,10 +1895,12 @@ function renderFileList() {
 
 // Auto save (desktop only): `autosave=true|false` in todo.cfg; saves to state.path shortly after each change.
 let autoSaveTimer = null;
+let touchHold = false;   // a finger is on an entry (long press / drag): saving would re-render the list under it
 function scheduleAutoSave() {
   clearTimeout(autoSaveTimer);
   if (!isTauri || !state.autoSave || !state.dirty || !state.path) return;
   autoSaveTimer = setTimeout(() => {
+    if (touchHold) return scheduleAutoSave();
     if (state.autoSave && state.dirty && state.path && state.editing === null) save();
   }, 600);
 }
@@ -1857,6 +1952,10 @@ async function openLastFile() {
       if (wm) { try { const a = JSON.parse(wm[1]); if (Array.isArray(a)) davServers = a.filter((x) => typeof x === 'string' && x); } catch { /* ignore */ } }
       const dm = cfg.match(/^\s*folder\s*=\s*(.+?)\s*$/m);
       if (dm && !(isAndroid && !isRemote(dm[1]))) state.folder = dm[1];
+      const fo = cfg.match(/^\s*folders\s*=\s*(.+?)\s*$/m);
+      if (fo) { try { const a = JSON.parse(fo[1]); if (Array.isArray(a)) state.mounts = a.filter((x) => typeof x === 'string' && isRemote(x)); } catch { /* ignore */ } }
+      if (state.folder && isRemote(state.folder)) addMount(state.folder);   // configs from before `folders=`
+      if (target && mountOf(target)) state.folder = mountOf(target);   // the last file lies in another mounted folder
       const rm = cfg.match(/^\s*recent\s*=\s*(.+?)\s*$/m);
       if (rm) { try { const a = JSON.parse(rm[1]); if (Array.isArray(a)) { state.recent = a.filter((x) => typeof x === 'string' && x).slice(0, 20); renderRecent(); } } catch { /* ignore */ } }
       const fm = cfg.match(/^\s*files\s*=\s*(.+?)\s*$/m);
@@ -1884,6 +1983,7 @@ async function openLastFile() {
       }
     }
     renderFileList();
+    listMounts();
     const candidates = [target, `${home}/todo.txt`].filter(Boolean);
     if (state.dirty && state.path) return; // keep unsaved work from the last session
     for (const p of candidates) {
@@ -2343,12 +2443,12 @@ function renderTask({ i, t }, idx) {
   if (t.level) { li.dataset.level = t.level; li.style.setProperty('--lvl', t.level); }
   if (i === parentIndex()) li.classList.add('parent-sel');
   // Parent selection (again = deselect): click the drag handle / line number, or click the entry
-  // while the add bar text already starts with a dash (= a sub-entry is being typed).
+  // while the add bar text already starts with a dash (= a sub-entry is being typed). Android: also a long press (see the touch gestures).
   li.addEventListener('click', (e) => {
     if (state.editing !== null) return;
     if (e.target.closest('.grip, .lineno')) { toggleParent(i); return; }
     if (e.target.closest('button, a, input, .dd, .actions, .dates')) return;
-    if (/^\s*-/.test(composer.addText)) toggleParent(i);
+    if (/^\s*-/.test(composer.addText)) { toggleParent(i); if (isAndroid) typeSubEntry(); }
   });
 
   // Drag handle: reorder / change priority when sorted by priority.
@@ -2491,6 +2591,7 @@ function render() {
   document.body.classList.toggle('wrap-input', state.wrapInput);
   $('#cornerToggle').setAttribute('aria-checked', state.cornerName);
   $('#touchBar').hidden = !state.touchBar || state.view === 'text';
+  syncSubBtn();
   document.body.classList.toggle('minimal', state.minimal);
   document.body.classList.toggle('nostatus', !state.statusBar);
   if (!state.minimal) document.body.classList.remove('show-bar', 'show-input');
@@ -2765,8 +2866,9 @@ function dropTask(lineIdx, pos) {
   for (let k = pos; k < viewItems.length; k++) if (isOpen(k) && !viewItems[k].t.level) { next = viewItems[k]; break; }
 
   const orig = state.lines[lineIdx];
-  const source = prev || next;
-  const raw = source ? T.setPriority(orig, source.t.priority) : orig;
+  // the priority of the group above (a sub-entry usually has none itself: its top-level entry counts)
+  const source = prev ? T.parse(state.lines[heads[prev.i]]) : next && next.t;
+  const raw = source ? T.setPriority(orig, source.priority) : orig;
   const block = [raw, ...state.lines.slice(lineIdx + 1, blockEnd + 1)];
 
   const rest = state.lines.map((l, i) => ({ l, i })).filter((o) => !inBlock(o.i));
@@ -2915,8 +3017,30 @@ function togglePrioPopup(anchor, current, pick) {
     return b;
   };
   const ic = (n) => el('i', { className: `fa-solid fa-${n}` });
+  /** Start a sub-entry (`- ` in front; tapping an entry then picks its parent), or leave it again (dashes and parent removed). */
+  const toggleSub = () => {
+    if (composer.mode !== 'add') composer.setMode('add');
+    input.focus();
+    const dashes = /^\s*-+\s*/.exec(input.value)?.[0] ?? '';
+    const p = parentIndex();
+    if (p >= 0) toggleParent(p);
+    if (p < 0 || dashes) {
+      checkpoint(input);
+      const pre = p >= 0 || dashes ? '' : '- ';
+      const caret = Math.max(0, (input.selectionStart ?? 0) - dashes.length) + pre.length;
+      input.value = pre + input.value.slice(dashes.length);
+      input.setSelectionRange(caret, caret);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    syncSubBtn();
+  };
+  const subBtn = btn([ic('indent')], 'Sub-entry (then tap the entry it belongs to)', toggleSub, 'tb-w');
+  subBtn.id = 'subBtn';
+  subBtn.setAttribute('aria-pressed', 'false');
+  input.addEventListener('input', syncSubBtn);
   bar.append(
     btn([ic('arrow-up-wide-short')], 'Priority', (e) => togglePrioPopup(e.currentTarget, null, setPrio), 'tb-w tb-prio'),
+    subBtn,
     btn([ic('folder-tree'), ' +'], 'Project (+name)', () => insert('+'), 'tb-w'),
     btn([ic('at'), ''], 'Context (@name)', () => insert('@'), 'tb-w'),
     btn([ic('calendar-day')], 'Due date (opens the calendar)', () => insert('due:'), 'tb-w'),
@@ -3131,27 +3255,92 @@ document.addEventListener('mousedown', (e) => {
 //  * minimal mode: pull the list down at its top / up at its bottom (also from the screen edge) = top bar / input bar appear,
 //    scrolling the other way hides them again; a tap on the list hides them too
 //  * entry: swipe right = done / open again, swipe left = edit
+//  * entry: long press + release = select as parent for new sub-entries (again = deselect);
+//    long press + drag = move it (like the grip on the desktop: sort by priority, open top-level entries only)
 //  * filter drawer: swipe left closes it
 if (isAndroid) {
   const list = $('#list');
   const bar = document.querySelector('.topbar');
   let g = null;
+  let pressTimer = 0;
+  let noClickUntil = 0;   // the tap that may follow a long press must not count as a click on the entry
+  addEventListener('click', (e) => { if (Date.now() < noClickUntil) { e.preventDefault(); e.stopPropagation(); } }, true);
   const atTop = () => list.scrollTop <= 0;
   const atBottom = () => list.scrollTop + list.clientHeight >= list.scrollHeight - 2;
   const focusedInput = () => !!document.querySelector('.composer:focus-within');
   const menuOpen = () => !!bar.querySelector('.dd-menu:not([hidden])') || bar.contains(document.activeElement);
   addEventListener('touchstart', (e) => {
+    clearTimeout(pressTimer);
+    touchHold = false;
     if (e.touches.length !== 1) { g = null; return; }
     const t = e.touches[0];
     const li = e.target instanceof Element ? e.target.closest('#list .task') : null;
     g = { x: t.clientX, y: t.clientY, li, dir: null, top: atTop(), bottom: atBottom(), edge: t.clientY < 56 ? 'top' : t.clientY > innerHeight - 56 ? 'bottom' : null, drawer: !!(e.target instanceof Element && e.target.closest('.sidebar')) };
+    if (li && state.editing === null && !e.target.closest('button, a, input, .dd, .actions')) {
+      const me = g;
+      touchHold = true;
+      pressTimer = setTimeout(() => {
+        if (g !== me || me.dir || state.editing !== null || !li.isConnected) return;
+        me.long = true;
+        me.line = Number(li.dataset.line);
+        me.raw = state.lines[me.line];
+        me.scroll = list.scrollTop;
+        const task = T.parse(me.raw);
+        me.canMove = state.sort === 'priority' && !task.done && !task.level;
+        li.classList.add('picked');
+      }, 450);
+    }
   }, { passive: true });
+  // ---- moving an entry after a long press ----
+  /** Drop position under the finger; below the last entry = after it. */
+  const touchDrop = (m) => {
+    const r = list.getBoundingClientRect();
+    const target = document.elementFromPoint(r.left + r.width / 2, Math.max(r.top + 1, Math.min(r.bottom - 2, m.cy)));
+    return target && list.contains(target) ? dropPoint({ target, clientY: m.cy }) : null;
+  };
+  const moveEntry = (m) => {
+    m.li.style.transition = 'none';
+    m.li.style.transform = `translateY(${m.cy - m.y + list.scrollTop - m.scroll}px)`;
+    clearDropMarks();
+    m.drop = touchDrop(m);
+    if (m.drop) m.drop.li.classList.add(m.drop.after ? 'drop-after' : 'drop-before');
+  };
+  /** Scrolls the list while the finger is near its upper / lower edge. */
+  const autoScroll = (m) => {
+    if (g !== m || !m.moving) return;
+    const r = list.getBoundingClientRect();
+    const d = m.cy < r.top + 48 ? -8 : m.cy > r.bottom - 48 ? 8 : 0;
+    const max = m.maxScroll;   // the moved entry itself must not make the list longer
+    const to = Math.max(0, Math.min(max, list.scrollTop + d));
+    if (d && to !== list.scrollTop) { list.scrollTop = to; moveEntry(m); }
+    if (m.canMove) requestAnimationFrame(() => autoScroll(m));
+  };
+  const endLong = (m) => {
+    m.li.classList.remove('picked', 'touch-drag');
+    m.li.style.transition = ''; m.li.style.transform = '';
+    clearDropMarks();
+  };
   addEventListener('touchmove', (e) => {
     if (!g) return;
     const t = e.touches[0];
+    if (g.long) {
+      if (e.cancelable) e.preventDefault();   // the list must not scroll with the finger now
+      g.cy = t.clientY;
+      if (!g.moving) {
+        if (Math.abs(t.clientX - g.x) < 10 && Math.abs(t.clientY - g.y) < 10) return;
+        g.moving = true;
+        if (!g.canMove) return;
+        g.maxScroll = list.scrollHeight - list.clientHeight;
+        g.li.classList.add('touch-drag');
+        requestAnimationFrame(((m) => () => autoScroll(m))(g));
+      }
+      if (g.canMove) moveEntry(g);
+      return;
+    }
     const dx = t.clientX - g.x, dy = t.clientY - g.y;
     if (!g.dir) {
       if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      clearTimeout(pressTimer);
       g.dir = Math.abs(dx) > Math.abs(dy) * 1.5 ? 'h' : 'v';
     }
     if (g.dir === 'h') {
@@ -3167,10 +3356,20 @@ if (isAndroid) {
     else if (dy < -28 && ((g.bottom && !document.body.classList.contains('show-input')) || g.edge === 'bottom')) { document.body.classList.add('show-input'); g.done = true; }
     else if (dy < -28 && document.body.classList.contains('show-bar') && !menuOpen()) hide('show-bar');
     else if (dy > 28 && document.body.classList.contains('show-input') && !focusedInput()) hide('show-input');
-  }, { passive: true });
+  }, { passive: false });
   const finish = (e) => {
     const m = g; g = null;
+    clearTimeout(pressTimer);
+    touchHold = false;
     if (!m) return;
+    if (m.long) {
+      noClickUntil = Date.now() + 400;
+      endLong(m);
+      if (state.lines[m.line] !== m.raw) return;   // the list was reloaded meanwhile
+      if (!m.moving) { toggleParent(m.line); typeSubEntry(); }
+      else if (m.canMove && m.drop && m.li.isConnected && m.drop.li.isConnected) dropTask(m.line, m.drop.pos);
+      return;
+    }
     if (m.li) { m.li.style.transition = ''; m.li.style.transform = ''; }
     const t = (e.changedTouches || [])[0];
     if (!t || m.dir !== 'h') return;
@@ -3185,7 +3384,7 @@ if (isAndroid) {
     else { state.editing = i; render(); }
   };
   addEventListener('touchend', finish, { passive: true });
-  addEventListener('touchcancel', () => { if (g && g.li) { g.li.style.transition = ''; g.li.style.transform = ''; } g = null; }, { passive: true });
+  addEventListener('touchcancel', () => { clearTimeout(pressTimer); touchHold = false; if (g && g.long) endLong(g); if (g && g.li) { g.li.style.transition = ''; g.li.style.transform = ''; } g = null; }, { passive: true });
   document.addEventListener('click', (e) => {
     if (!state.minimal || !(e.target instanceof Element)) return;
     if (e.target.closest('.topbar, .composer, .help, .dd-menu')) return;
@@ -3248,6 +3447,7 @@ function wireDropdown(d) {
   };
 }
 document.querySelectorAll('.dd').forEach(wireDropdown);
+$('#fileDd .file-btn').addEventListener('click', listMounts);   // up-to-date file lists of the WebDAV folders
 document.addEventListener('click', closeMenus);
 // Also on mousedown anywhere outside an open menu (capture: works even where click is swallowed,
 // e.g. window dragging in frameless mode or handlers that stop propagation).

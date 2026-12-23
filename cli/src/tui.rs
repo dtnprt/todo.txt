@@ -114,6 +114,8 @@ enum PKind {
     Up,
     Dir,
     File,
+    /// Another WebDAV folder in use (`folders=`), `name` = its URL.
+    Mount,
 }
 
 struct PEntry {
@@ -169,6 +171,14 @@ impl Picker {
             };
             if let Some(n) = n {
                 entries.push(PEntry { name: n, kind: PKind::File });
+            }
+        }
+        // the other WebDAV folders in use (`folders=`), one key press away
+        let here = dir.to_string_lossy().trim_end_matches('/').to_string();
+        for m in config::Config::load().folders {
+            let url = m.to_string_lossy().into_owned();
+            if url.trim_end_matches('/') != here {
+                entries.push(PEntry { name: url, kind: PKind::Mount });
             }
         }
         let idx = select.and_then(|n| entries.iter().position(|e| e.name == n)).unwrap_or(0);
@@ -585,10 +595,11 @@ impl App {
                         };
                         *pk = Picker::new(dir, None);
                     }
+                    PKind::Mount => *pk = Picker::new(PathBuf::from(&e.name), None),
                     PKind::File if k.code == KeyCode::Enter => {
                         let path = folder::join(&pk.dir, &e.name);
                         // staying in the folder keeps folder mode; a file elsewhere leaves it
-                        let folder = if self.folder.as_deref() == Some(pk.dir.as_path()) { self.folder.clone() } else { None };
+                        let folder = if self.folder.as_deref() == Some(pk.dir.as_path()) { self.folder.clone() } else { config::Config::load().mount_of(&path) };
                         self.picker = None;
                         self.switch_file(path, folder, true);
                     }
@@ -2012,6 +2023,7 @@ impl App {
             .iter()
             .map(|e| match e.kind {
                 PKind::Up => ListItem::new(Span::styled("..  (up)", Style::default().fg(Color::LightBlue))),
+                PKind::Mount => ListItem::new(Span::styled(format!("WebDAV: {}", e.name), Style::default().fg(Color::LightCyan))),
                 PKind::Dir => ListItem::new(Span::styled(format!("{}/", e.name), Style::default().fg(Color::LightBlue))),
                 PKind::File => {
                     let cur = pk.dir == self.path.parent().map(|p| p.to_path_buf()).unwrap_or_default()

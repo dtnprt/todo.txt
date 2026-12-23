@@ -38,6 +38,8 @@ pub struct Config {
     pub sort: Option<String>,
     /// Folder mode: a folder whose `*.txt` files are all todo lists (`folder=`, shared with the desktop app).
     pub folder: Option<PathBuf>,
+    /// WebDAV folders in use (`folders=["https://host/dav/dir/"]`, shared with the desktop app); `folder` is the active one.
+    pub folders: Vec<PathBuf>,
     /// View settings of the terminal UI (`showdone=`, `sidebar=`, `calendar=`).
     pub show_done: Option<bool>,
     pub sidebar: Option<bool>,
@@ -76,13 +78,32 @@ impl Config {
                 "sidebar" => cfg.sidebar = parse_bool(v),
                 "calendar" => cfg.calendar = parse_bool(v),
                 "statusbar" => cfg.statusbar = parse_bool(v),
+                "folders" => cfg.folders = parse_json_strings(v).into_iter().map(PathBuf::from).collect(),
                 "webdav" => cfg.webdav = parse_json_strings(v),
                 "files" => cfg.files = parse_json_strings(v).into_iter().map(PathBuf::from).collect(),
                 "recent" => cfg.recent = parse_json_strings(v).into_iter().map(PathBuf::from).collect(),
                 _ => cfg.other.push((k.to_string(), v.to_string())),
             }
         }
+        cfg.mount_active(); // configs from before `folders=`
         cfg
+    }
+
+    /// The active folder, if it is a WebDAV folder, belongs to the list of folders in use.
+    fn mount_active(&mut self) {
+        let same = |a: &std::path::Path, b: &std::path::Path| a.to_string_lossy().trim_end_matches('/') == b.to_string_lossy().trim_end_matches('/');
+        if let Some(d) = self.folder.clone().filter(|d| crate::folder::is_remote_dir(d)) {
+            if !self.folders.iter().any(|f| same(f, &d)) {
+                self.folders.push(d);
+            }
+        }
+    }
+
+    /// The WebDAV folder in use that directly contains `file`.
+    pub fn mount_of(&self, file: &std::path::Path) -> Option<PathBuf> {
+        let dir = crate::folder::parent_of(file)?;
+        let d = dir.to_string_lossy().trim_end_matches('/').to_string();
+        self.folders.iter().find(|f| f.to_string_lossy().trim_end_matches('/') == d).cloned()
     }
 
     /// Put `path` at the top of the recent files (at most `MAX_RECENT`, no duplicates).
@@ -116,6 +137,12 @@ impl Config {
         }
         if let Some(f) = &self.folder {
             out.push_str(&format!("folder={}\n", f.display()));
+        }
+        let mut all = self.clone();
+        all.mount_active();
+        if !all.folders.is_empty() {
+            let items: Vec<String> = all.folders.iter().map(|f| json_string(&f.display().to_string())).collect();
+            out.push_str(&format!("folders=[{}]\n", items.join(",")));
         }
         for (k, v) in [("showdone", self.show_done), ("sidebar", self.sidebar), ("calendar", self.calendar), ("statusbar", self.statusbar)] {
             if let Some(v) = v {
